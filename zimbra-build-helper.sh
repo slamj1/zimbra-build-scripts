@@ -19,6 +19,18 @@
 MAINDIR=/home/git
 PROJECTDIR=zimbra
 
+# ------------------------------------------------------------------------------
+# Release-tag enforcement (fail-closed):
+# A build may ONLY proceed from a release tag (X.Y.Z, e.g. 10.1.21) that is
+# actually published by the upstream Zimbra project on GitHub. The tag must be
+# set as BUILD_TAG in config.build and must exist on every repo in GATE_REPOS
+# under ZIMBRA_GIT_ORG, otherwise --build-zimbra refuses to start.
+# GATE_REPOS: zm-build drives the build; zm-mailbox is the primary module repo
+# whose tag proves the per-module tagged release set was published.
+# ------------------------------------------------------------------------------
+GATE_REPOS="zm-build zm-mailbox"
+ZIMBRA_GIT_ORG="https://github.com/Zimbra"
+
 #########################################
 # DON"T EDIT ANYTHING BELOW THESE LINES #
 #########################################
@@ -148,6 +160,69 @@ is_ant_excluded() {
     fi
 }
 
+# rc 0 only when refs/tags/<$2> exists on <$1> in the upstream Zimbra org
+repo_tag_exists() {
+    [ -n "$(git ls-remote --exit-code --tags "${ZIMBRA_GIT_ORG}/$1.git" "refs/tags/$2" 2>/dev/null)" ]
+}
+
+# Fail-closed gate: config.build must carry BUILD_TAG = X.Y.Z matching
+# BUILD_RELEASE_NO, and that tag must be published upstream in every GATE_REPO.
+# Sets global BUILD_TAG for downstream clones on success.
+validate_release_tag() {
+    BUILD_TAG=`grep -E '^BUILD_TAG *=' config.build | head -1 | awk -F= '{gsub(/[ \t\r]/,"",$2); print $2}'`
+
+    if [ -z "${BUILD_TAG}" ]; then
+        echo -e "${RED}ERROR: BUILD_TAG is not set in config.build.${NORMAL}"
+        echo "Builds are only allowed from a release tag published by upstream Zimbra."
+        echo "Add a line such as: BUILD_TAG = 10.1.21"
+        echo "Tags live at ${ZIMBRA_GIT_ORG}/zm-build/tags"
+        return 1
+    fi
+
+    if ! [[ "${BUILD_TAG}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        echo -e "${RED}ERROR: BUILD_TAG '${BUILD_TAG}' is not a valid Zimbra release tag (expected X.Y.Z).${NORMAL}"
+        return 1
+    fi
+
+    BUILD_RELEASE_NO_CFG=`grep -E '^BUILD_RELEASE_NO *=' config.build | head -1 | awk -F= '{gsub(/[ \t\r]/,"",$2); print $2}'`
+    if [ "${BUILD_RELEASE_NO_CFG}" != "${BUILD_TAG}" ]; then
+        echo -e "${RED}ERROR: config.build BUILD_RELEASE_NO (${BUILD_RELEASE_NO_CFG}) does not match BUILD_TAG (${BUILD_TAG}).${NORMAL}"
+        echo "Both must name the same upstream release tag."
+        return 1
+    fi
+
+    echo "Validating release tag ${BUILD_TAG} against ${ZIMBRA_GIT_ORG} ..."
+    MISSING=""
+    for REPO in ${GATE_REPOS}; do
+        if repo_tag_exists "${REPO}" "${BUILD_TAG}"; then
+            echo "  [OK]      ${REPO}:${BUILD_TAG}"
+        else
+            echo -e "  ${RED}[MISSING]${NORMAL} ${REPO}: tag ${BUILD_TAG} not found"
+            MISSING="${MISSING} ${REPO}"
+        fi
+    done
+    if [ -n "${MISSING}" ]; then
+        echo -e "${RED}ERROR: release tag ${BUILD_TAG} is not published upstream in:${MISSING}${NORMAL}"
+        echo "Refusing to build. Choose a tag listed at ${ZIMBRA_GIT_ORG}/zm-build/tags"
+        echo "(upstream publishes the tag once the release is complete - before that"
+        echo " there is no verified source containing its fixes)."
+        return 1
+    fi
+    echo "Release tag ${BUILD_TAG} validated against upstream."
+    return 0
+}
+
+# Clone a (config-only) upstream repo pinned to BUILD_TAG when the repo carries
+# the tag; otherwise clone its default branch with a loud warning.
+clone_pinned_repo() {
+    if repo_tag_exists "$1" "${BUILD_TAG}"; then
+        git clone --branch "${BUILD_TAG}" "${ZIMBRA_GIT_ORG}/$1"
+    else
+        echo -e "${YELLOW}WARNING: ${ZIMBRA_GIT_ORG}/$1 has no tag ${BUILD_TAG}; cloning default branch (config-only repo).${NORMAL}"
+        git clone "${ZIMBRA_GIT_ORG}/$1"
+    fi
+}
+
 build_zimbra() {
     # Exit if no config.build file
     if [ ! -f config.build ]
@@ -159,6 +234,9 @@ build_zimbra() {
         echo -e "if you wish to build Zimbra 10.\n"
         exit 1
     fi
+
+    # Enforce: build ONLY from a release tag published by upstream Zimbra on GitHub
+    validate_release_tag || exit 1
 
     # Get current userid - we need this if using sudo to fix directory permissions
     USERID=`echo ${USER}`
@@ -232,8 +310,8 @@ build_zimbra() {
     ZIMBRA_VER=`grep BUILD_RELEASE_NO config.build | awk '{print $3}'`
     if [ "${ZIMBRA_VER}" == "9.0.0" ]
     then
-        git clone https://github.com/zimbra/zm-jetty-conf
-        git clone https://github.com/zimbra/zm-nginx-conf
+        clone_pinned_repo zm-jetty-conf
+        clone_pinned_repo zm-nginx-conf
         patch -l ${MAINDIR}/${PROJECTDIR}/zm-jetty-conf/conf/jetty/jetty.xml.production zimbra-jetty.xml.production.patch
         patch -l ${MAINDIR}/${PROJECTDIR}/zm-nginx-conf/conf/nginx/nginx.conf.main.template zimbra-nginx.conf.main.template.patch
     fi
@@ -246,8 +324,8 @@ build_zimbra() {
     #    patch -l ${MAINDIR}/${PROJECTDIR}/zm-aspell/conf/httpd.conf zimbra-aspell-httpd.conf.patch
     #fi
 
-    # Clone zm-build repository
-    git clone https://github.com/zimbra/zm-build
+    # Clone zm-build repository pinned to the validated upstream release tag
+    git clone --branch "${BUILD_TAG}" ${ZIMBRA_GIT_ORG}/zm-build
     cp config.build ${MAINDIR}/${PROJECTDIR}/zm-build
 
     # Set repositories to use 90 instead of 1000
@@ -277,8 +355,10 @@ build_zimbra() {
     mkdir -p ~/.ivy2/cache
 
     # Change to build directory and build Zimbra
+    # All module repos cloned by build.pl resolve to the validated upstream tag
+    # (a module repo missing the tag fails its checkout -> fail-closed build).
     cd ${MAINDIR}/${PROJECTDIR}/zm-build
-    ENV_CACHE_CLEAR_FLAG=true ./build.pl --ant-options -DskipTests=true --ant-options -DskipCoverage=true --ant-options -DskipSonarScan=true --git-default-branch=develop
+    ENV_CACHE_CLEAR_FLAG=true ./build.pl --ant-options -DskipTests=true --ant-options -DskipCoverage=true --ant-options -DskipSonarScan=true --git-default-branch=${BUILD_TAG}
 
     # Inform where archive can be found or error message if problem with build
     if [ $? == 0 ]

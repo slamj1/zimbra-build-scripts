@@ -1,7 +1,12 @@
 # Zimbra 10 Build Info
 BUILD_NO = 0001
 BUILD_RELEASE = DAFFODIL
-BUILD_RELEASE_NO = 10.1.22
+# BUILD_TAG: release tag published by upstream Zimbra at https://github.com/Zimbra
+# (zm-build + zm-mailbox tags). The build REFUSES to start unless this tag exists
+# upstream. BUILD_RELEASE_NO must match BUILD_TAG. Pick a tag from
+# https://github.com/Zimbra/zm-build/tags (latest verified available: 10.1.21).
+BUILD_RELEASE_NO = 10.1.21
+BUILD_TAG = 10.1.21
 BUILD_RELEASE_CANDIDATE = GA
 BUILD_TYPE = FOSS
 BUILD_THIRDPARTY_SERVER = files.zimbra.com

@@ -182,6 +182,15 @@ docker volume rm zbs
 docker image rm zbs
 ```
 
+# Release tag enforcement (SaasyCloud)
+
+Builds are only allowed from a release tag actually published by the upstream Zimbra project on GitHub (https://github.com/Zimbra). This is the primary patch-availability source: Zimbra's binary repos can lag (or never arrive for FOSS), but a release is only real source when it is tagged upstream.
+
+- Set `BUILD_TAG = X.Y.Z` in `config.build` (e.g. `BUILD_TAG = 10.1.21`) — and keep `BUILD_RELEASE_NO` identical to it; the script refuses mismatches.
+- Before any destructive build prep, `zimbra-build-helper.sh` verifies the tag exists on **every** repo in `GATE_REPOS` (default: `zm-build` + `zm-mailbox`, configurable at the top of the script) via `git ls-remote`. If a tag is missing anywhere, the build **refuses to start**.
+- `zm-build` is then cloned at that exact tag and `build.pl` runs with `--git-default-branch=<tag>`, so every module repo build.pl fetches resolves to the tagged release — a module repo missing the tag fails its checkout and the build fails (fail-closed).
+- Rationale: `develop`-tip builds carry no guarantee they contain an announced release's fixes (a version can appear in vendor advisories days-to-weeks before its source tag exists upstream). Check https://github.com/Zimbra/zm-build/tags before setting `BUILD_TAG`.
+
 # Disclaimer
 
 Please note I cannot be held responsible for misuse of this script or any adverse affects on your system. The script is provided as-is.
