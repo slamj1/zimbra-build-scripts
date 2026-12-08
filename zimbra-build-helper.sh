@@ -212,6 +212,110 @@ validate_release_tag() {
     return 0
 }
 
+# ------------------------------------------------------------------------------
+# Per-repo ref resolution (fail-closed), run inside the tag-pinned zm-build
+# clone against the manifest build.pl itself uses
+# (instructions/FOSS_repo_list.pl -> the same 54 module repos).
+#
+# Upstream Zimbra releases are TAGS, not branches, and the frozen third-party
+# forks in the manifest (ical4j-0.9.16-patched, ant-*-patched, ...) are only
+# tagged per major release (e.g. 10.1.0) - a 10.1.21 branch/tag simply does
+# not exist on them. So --git-default-branch=<tag> cannot work. Instead every
+# repo is resolved explicitly and pinned via build.pl --git-overrides:
+#
+#   1. manifest declares tag/branch/remote -> build.pl uses it (upstream intent)
+#   2. refs/tags/<BUILD_TAG> exists          -> pin tag <BUILD_TAG>
+#   3. refs/heads/release/<BUILD_TAG> exists -> pin branch release/<BUILD_TAG>
+#   4. refs/heads/<BUILD_TAG> exists         -> pin branch <BUILD_TAG>
+#   5. newest published X.Y.Z(-GA) tag       -> pin that tag (loud warning;
+#      frozen forks are unchanged between majors; this pins a real published
+#      commit instead of a moving branch tip)
+#   6. none of the above                     -> build ABORTS (no develop/
+#      master fallback, ever)
+#
+# Every resolution (repo, ref, commit SHA) is written to a per-build source
+# manifest under ${MAINDIR}/${PROJECTDIR} for audit/reproducibility.
+# ------------------------------------------------------------------------------
+resolve_repo_refs() {
+    REPO_LIST="instructions/FOSS_repo_list.pl"
+    if [ ! -f "${REPO_LIST}" ]; then
+        echo -e "${RED}ERROR: ${REPO_LIST} not found (must run inside the tag-pinned zm-build clone).${NORMAL}"
+        return 1
+    fi
+
+    GIT_OVERRIDE_ARGS=()
+    UNRESOLVED=""
+    BUILD_MANIFEST="${MAINDIR}/${PROJECTDIR}/build-manifest-${BUILD_TAG}.txt"
+    : > "${BUILD_MANIFEST}"
+
+    echo "Resolving module repo refs for release ${BUILD_TAG} (fail-closed) ..."
+    while IFS= read -r line; do
+        repo=`echo "${line}" | sed -nE 's/.*name[[:space:]]*=>[[:space:]]*"([^"]+)".*/\1/p'`
+        [ -z "${repo}" ] && continue
+        mtag=`echo "${line}" | sed -nE 's/.*tag[[:space:]]*=>[[:space:]]*"([^"]+)".*/\1/p'`
+        mbranch=`echo "${line}" | sed -nE 's/.*branch[[:space:]]*=>[[:space:]]*"([^"]+)".*/\1/p'`
+        mremote=`echo "${line}" | sed -nE 's/.*remote[[:space:]]*=>[[:space:]]*"([^"]+)".*/\1/p'`
+
+        if [ -n "${mtag}" ] || [ -n "${mbranch}" ] || [ -n "${mremote}" ]; then
+            echo "  [MANIFEST]  ${repo}: build.pl manifest pin (tag='${mtag}' branch='${mbranch}' remote='${mremote}')"
+            printf '%-45s manifest\ttag=%s branch=%s remote=%s\n' "${repo}" "${mtag}" "${mbranch}" "${mremote}" >> "${BUILD_MANIFEST}"
+            continue
+        fi
+
+        refs=`git ls-remote "${ZIMBRA_GIT_ORG}/${repo}.git" 2>/dev/null`
+        if [ -z "${refs}" ]; then
+            echo -e "  ${RED}[UNRESOLVED]${NORMAL} ${repo}: no refs reachable at ${ZIMBRA_GIT_ORG}/${repo}.git"
+            UNRESOLVED="${UNRESOLVED} ${repo}"
+            continue
+        fi
+
+        sha=`echo "${refs}" | awk -v r="refs/tags/${BUILD_TAG}" '$2 == r {print $1; exit}'`
+        if [ -n "${sha}" ]; then
+            GIT_OVERRIDE_ARGS+=(--git-overrides "${repo}.tag=${BUILD_TAG}")
+            echo "  [TAG]       ${repo}:${BUILD_TAG}"
+            printf '%-45s tag\t%s\t%s\n' "${repo}" "${BUILD_TAG}" "${sha}" >> "${BUILD_MANIFEST}"
+            continue
+        fi
+
+        sha=`echo "${refs}" | awk -v r="refs/heads/release/${BUILD_TAG}" '$2 == r {print $1; exit}'`
+        if [ -n "${sha}" ]; then
+            GIT_OVERRIDE_ARGS+=(--git-overrides "${repo}.branch=release/${BUILD_TAG}")
+            echo "  [BRANCH]    ${repo}:release/${BUILD_TAG}"
+            printf '%-45s branch\trelease/%s\t%s\n' "${repo}" "${BUILD_TAG}" "${sha}" >> "${BUILD_MANIFEST}"
+            continue
+        fi
+
+        sha=`echo "${refs}" | awk -v r="refs/heads/${BUILD_TAG}" '$2 == r {print $1; exit}'`
+        if [ -n "${sha}" ]; then
+            GIT_OVERRIDE_ARGS+=(--git-overrides "${repo}.branch=${BUILD_TAG}")
+            echo "  [BRANCH]    ${repo}:${BUILD_TAG}"
+            printf '%-45s branch\t%s\t%s\n' "${repo}" "${BUILD_TAG}" "${sha}" >> "${BUILD_MANIFEST}"
+            continue
+        fi
+
+        last_tag=`echo "${refs}" | awk '/refs\/tags\// {sub("refs/tags/","",$2); print $2}' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+(-GA)?$' | sort -V | tail -1`
+        if [ -n "${last_tag}" ]; then
+            sha=`echo "${refs}" | awk -v r="refs/tags/${last_tag}" '$2 == r {print $1; exit}'`
+            GIT_OVERRIDE_ARGS+=(--git-overrides "${repo}.tag=${last_tag}")
+            echo -e "  ${YELLOW}[LAST TAG]  ${repo}: no ${BUILD_TAG}; pinned to last published tag ${last_tag}${NORMAL}"
+            printf '%-45s tag(last)\t%s\t%s\n' "${repo}" "${last_tag}" "${sha}" >> "${BUILD_MANIFEST}"
+            continue
+        fi
+
+        echo -e "  ${RED}[UNRESOLVED]${NORMAL} ${repo}: no release ref and no published X.Y.Z tag"
+        UNRESOLVED="${UNRESOLVED} ${repo}"
+    done < "${REPO_LIST}"
+
+    if [ -n "${UNRESOLVED}" ]; then
+        echo -e "${RED}ERROR: could not resolve a safe upstream ref for:${UNRESOLVED}${NORMAL}"
+        echo "Refusing to build (no silent develop/master fallback)."
+        return 1
+    fi
+
+    echo "Module repo refs resolved; source manifest written to ${BUILD_MANIFEST}"
+    return 0
+}
+
 # Clone a (config-only) upstream repo pinned to BUILD_TAG when the repo carries
 # the tag; otherwise clone its default branch with a loud warning.
 clone_pinned_repo() {
@@ -355,10 +459,12 @@ build_zimbra() {
     mkdir -p ~/.ivy2/cache
 
     # Change to build directory and build Zimbra
-    # All module repos cloned by build.pl resolve to the validated upstream tag
-    # (a module repo missing the tag fails its checkout -> fail-closed build).
+    # Every module repo is pinned to an explicit upstream ref resolved
+    # fail-closed against GitHub (see resolve_repo_refs); a repo with no safe
+    # upstream ref aborts the build before any clone starts.
     cd ${MAINDIR}/${PROJECTDIR}/zm-build
-    ENV_CACHE_CLEAR_FLAG=true ./build.pl --ant-options -DskipTests=true --ant-options -DskipCoverage=true --ant-options -DskipSonarScan=true --git-default-branch=${BUILD_TAG}
+    resolve_repo_refs || exit 1
+    ENV_CACHE_CLEAR_FLAG=true ./build.pl --ant-options -DskipTests=true --ant-options -DskipCoverage=true --ant-options -DskipSonarScan=true "${GIT_OVERRIDE_ARGS[@]}"
 
     # Inform where archive can be found or error message if problem with build
     if [ $? == 0 ]

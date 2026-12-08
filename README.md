@@ -188,7 +188,8 @@ Builds are only allowed from a release tag actually published by the upstream Zi
 
 - Set `BUILD_TAG = X.Y.Z` in `config.build` (e.g. `BUILD_TAG = 10.1.21`) — and keep `BUILD_RELEASE_NO` identical to it; the script refuses mismatches.
 - Before any destructive build prep, `zimbra-build-helper.sh` verifies the tag exists on **every** repo in `GATE_REPOS` (default: `zm-build` + `zm-mailbox`, configurable at the top of the script) via `git ls-remote`. If a tag is missing anywhere, the build **refuses to start**.
-- `zm-build` is then cloned at that exact tag and `build.pl` runs with `--git-default-branch=<tag>`, so every module repo build.pl fetches resolves to the tagged release — a module repo missing the tag fails its checkout and the build fails (fail-closed).
+- `zm-build` is then cloned at that exact tag. Every module repo `build.pl` fetches is pinned **per repo** via `--git-overrides` after a fail-closed resolution pass (`resolve_repo_refs`): release tag → `release/<tag>` branch → `<tag>` branch → the repo's own last published `X.Y.Z` tag (loud warning; frozen third-party forks like `ical4j-0.9.16-patched` are only tagged per major release, e.g. `10.1.0` — they have no `10.1.21` ref at all). A repo that resolves to no safe upstream ref **aborts the build**; there is never a silent `develop`/`master` fallback.
+- Each build writes a source manifest (`/home/git/zimbra/build-manifest-<tag>.txt`: repo, pinned ref, commit SHA) for audit/reproducibility.
 - Rationale: `develop`-tip builds carry no guarantee they contain an announced release's fixes (a version can appear in vendor advisories days-to-weeks before its source tag exists upstream). Check https://github.com/Zimbra/zm-build/tags before setting `BUILD_TAG`.
 
 # Disclaimer
